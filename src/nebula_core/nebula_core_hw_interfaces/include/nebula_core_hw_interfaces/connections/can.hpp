@@ -114,13 +114,20 @@ public:
     CanSocket bind() &&
     {
       if (config_.interface_name.rfind("mock_fd:", 0) != 0) {
+        sockaddr_can addr{};
+        addr.can_family = AF_CAN;
+#if defined(__APPLE__)
+        // BSD has neither the SIOCGIFINDEX request nor ifreq::ifr_ifindex; if_nametoindex() asks the
+        // same question and is what the Linux ioctl does internally.
+        const unsigned int if_index = if_nametoindex(config_.interface_name.c_str());
+        if (if_index == 0U) throw SocketError(errno);
+        addr.can_ifindex = static_cast<int>(if_index);
+#else
         ifreq ifr{};
         std::strncpy(ifr.ifr_name, config_.interface_name.c_str(), IFNAMSIZ - 1);
         if (ioctl(sock_fd_.get(), SIOCGIFINDEX, &ifr) == -1) throw SocketError(errno);
-
-        sockaddr_can addr{};
-        addr.can_family = AF_CAN;
         addr.can_ifindex = ifr.ifr_ifindex;
+#endif
 
         int result = ::bind(sock_fd_.get(), (sockaddr *)&addr, sizeof(addr));
         if (result == -1) throw SocketError(errno);
@@ -225,7 +232,14 @@ public:
   void set_timestamping(bool enable)
   {
     int timestamping = enable ? 1 : 0;
+#if defined(__APPLE__)
+    // macOS has no SO_TIMESTAMPNS. SO_TIMESTAMP is the equivalent it does have, delivering a
+    // struct timeval rather than a timespec, so the resolution is microseconds instead of
+    // nanoseconds -- extract_timestamp() below scales accordingly.
+    auto result = sock_fd_.setsockopt(SOL_SOCKET, SO_TIMESTAMP, timestamping);
+#else
     auto result = sock_fd_.setsockopt(SOL_SOCKET, SO_TIMESTAMPNS, timestamping);
+#endif
     if (!result.has_value() && config_.interface_name.rfind("mock_fd:", 0) != 0) {
       throw SocketError(result.error());
     }
@@ -349,11 +363,20 @@ private:
   {
     for (struct cmsghdr * cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
          cmsg = CMSG_NXTHDR(const_cast<msghdr *>(&msg), cmsg)) {
+#if defined(__APPLE__)
+      // SO_TIMESTAMP arrives as SCM_TIMESTAMP carrying a struct timeval.
+      if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_TIMESTAMP) {
+        struct timeval * tv = reinterpret_cast<struct timeval *>(CMSG_DATA(cmsg));
+        return static_cast<uint64_t>(tv->tv_sec) * 1000000000ULL +
+               static_cast<uint64_t>(tv->tv_usec) * 1000ULL;
+      }
+#else
       if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SO_TIMESTAMPNS) {
         struct timespec * ts = reinterpret_cast<struct timespec *>(CMSG_DATA(cmsg));
         return static_cast<uint64_t>(ts->tv_sec) * 1000000000ULL +
                static_cast<uint64_t>(ts->tv_nsec);
       }
+#endif
     }
     return std::nullopt;
   }
